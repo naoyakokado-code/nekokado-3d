@@ -1,7 +1,7 @@
 // LINE受信箱：共有メニューから届いたものを受け取り、画面に渡す
 importScripts('./store.js');
 
-const CACHE = 'line-inbox-v2';
+const CACHE = 'line-inbox-v5';
 const ASSETS = ['./', './index.html', './app.js', './store.js', './manifest.webmanifest',
                 './icon-192.png', './icon-512.png'];
 

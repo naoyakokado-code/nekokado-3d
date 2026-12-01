@@ -30,9 +30,27 @@
   let current = null;          // いま送ろうとしている共有（IndexedDB の 1 件）
   let busy = false;
 
-  function toast(t, cls, ms) {
+  // action を渡すと、帯の右に押せる文字（「元に戻す」など）が付く
+  function toast(t, cls, ms, action) {
     const m = $('msg'); m.textContent = t; m.className = cls || ''; m.style.display = 'block';
+    if (action) {
+      const b = document.createElement('button');
+      b.className = 'act'; b.textContent = action.label;
+      b.onclick = () => { m.style.display = 'none'; action.run(); };
+      m.appendChild(b);
+    }
     clearTimeout(toast._t); if (ms !== 0) toast._t = setTimeout(() => { m.style.display = 'none'; }, ms || 3500);
+  }
+
+  // ---- 送らずに消す（消した直後は「元に戻す」で戻せる） ----
+  async function discard(item) {
+    if (!item || busy) return;
+    await LIStore.del(item.id);
+    if (current && current.id === item.id) current = null;
+    await start(true);
+    toast('送らずに消しました', '', 6000, { label: '元に戻す', run: async () => {
+      await LIStore.put(item); showItem(item); refreshQueue(); toast('戻しました', 'ok');
+    } });
   }
 
   function stamp(d) {
@@ -101,16 +119,35 @@
   });
   $('clearBtn').addEventListener('click', () => { $('text').value = ''; });
 
+  // 一覧に出す 1 行の説明（ファイル名か、文の書き出し）
+  function label(item) {
+    const f = (item.files || []).map((x) => x.name);
+    const t = [item.title, item.text, item.url].filter(Boolean).join(' ').replace(/\s+/g, ' ');
+    const s = f.length ? f.join('、') : (t ? '「' + t.slice(0, 24) + (t.length > 24 ? '…' : '') + '」' : '（空）');
+    const d = new Date(item.at || item.id);
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + String(d.getHours()).padStart(2, '0') + ':' +
+           String(d.getMinutes()).padStart(2, '0') + '　' + s;
+  }
+
   async function refreshQueue() {
     const all = await LIStore.all();
-    const left = all.filter((x) => !current || x.id !== current.id);
+    const left = all.filter((x) => !current || x.id !== current.id).sort((a, b) => b.id - a.id);
     const q = $('queue');
-    if (left.length) {
-      q.innerHTML = '送れていないものが ' + left.length + ' 件あります。<button class="ghost" style="margin-left:8px;padding:6px 10px">表示する</button>';
-      q.querySelector('button').onclick = () => { showItem(left[0]); refreshQueue(); };
-      q.classList.remove('hidden');
-    } else q.classList.add('hidden');
+    if (!left.length) { q.classList.add('hidden'); return; }
+    q.innerHTML = '<div>送れていないものが ' + left.length + ' 件あります</div>' + left.map((x) =>
+      '<div class="qrow" data-id="' + x.id + '"><span>' + esc(label(x)) + '</span>' +
+      '<button class="ghost small" data-act="show">表示</button>' +
+      '<button class="ghost small danger" data-act="del">消す</button></div>').join('');
+    q.onclick = (e) => {
+      const b = e.target.closest('button'); if (!b) return;
+      const item = left.find((x) => String(x.id) === b.closest('.qrow').dataset.id);
+      if (!item) return;
+      if (b.dataset.act === 'show') { showItem(item); refreshQueue(); window.scrollTo(0, 0); }
+      else discard(item);
+    };
+    q.classList.remove('hidden');
   }
+  $('discardBtn').addEventListener('click', () => discard(current));
 
   // ---- 送信 ----
   function b64(buf) {
@@ -138,6 +175,14 @@
     }
     if (!items.length) { toast('送るものがありません', 'err'); return; }
 
+    // Claude への一言。受信箱にも「依頼.txt」として残す（貼り付けを忘れても読めるように）
+    const note = $('note').value.trim();
+    const names = items.map((x) => x.name);
+    if (note) {
+      items.push({ kind: 'text', name: head + '依頼.txt',
+                   text: memo(sender, now, note + '\n\n対象: ' + names.join('、')) });
+    }
+
     busy = true; toast('送っています…', '', 0);
     try {
       const r = await fetch(LS.url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -149,11 +194,33 @@
       if (!current) $('text').value = '';
       toast(sender + ' として ' + j.saved.length + ' 件を受信箱に入れました', 'ok');
       current = null;
+      $('note').value = '';
       await start(true);
+      showAfter(sender, names, note);
     } catch (e) {
       toast('送れませんでした（' + e.message + '）。手元に残してあるので、電波のある所でもう一度押してください', 'err', 6000);
     } finally { busy = false; }
   }
+  // ---- 送った直後：Claude に話しかける文を作る ----
+  function askText(sender, names, note) {
+    return 'Google ドライブの LINE受信箱（PC では G:\\マイドライブ\\LINE受信箱）に送った ' + sender + ' さんからのものを見てください。\n' +
+           names.map((n) => '・' + n).join('\n') + '\n' + (note || '中身を読んで、振り分けと見積ツールへの記録をお願いします。');
+  }
+  function showAfter(sender, names, note) {
+    const t = askText(sender, names, note);
+    $('askText').textContent = t;
+    $('after').classList.remove('hidden');
+    window.scrollTo(0, 0);
+  }
+  async function copyAsk() {
+    try { await navigator.clipboard.writeText($('askText').textContent); return true; }
+    catch (e) { toast('コピーできませんでした。文を長押ししてコピーしてください', 'err'); return false; }
+  }
+  $('copyBtn').addEventListener('click', async () => { if (await copyAsk()) toast('コピーしました', 'ok'); });
+  // Claude のアプリが入っていれば claude.ai のリンクはアプリで開く
+  $('askBtn').addEventListener('click', async () => { await copyAsk(); location.href = 'https://claude.ai/code'; });
+  $('chatBtn').addEventListener('click', async () => { await copyAsk(); location.href = 'https://claude.ai/new'; });
+
   function memo(sender, d, t) {
     t = String(t).replace(/\r\n?/g, '\n');
     return '送り主: ' + sender + '\n受け取り: ' + d.toLocaleString('ja-JP') + '\n経路: LINE受信箱アプリ\n\n' + t + '\n';
@@ -161,6 +228,7 @@
 
   // ---- 起動 ----
   async function start(after) {
+    $('after').classList.add('hidden');
     $('state').textContent = LS.url ? '' : '未設定';
     $('setup').classList.toggle('hidden', !!LS.url);
     $('pick').classList.toggle('hidden', !LS.url);
